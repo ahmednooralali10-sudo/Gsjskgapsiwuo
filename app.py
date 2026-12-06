@@ -397,7 +397,7 @@ def load_users() -> dict:
             "admin": {
                 "password": hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest(),
                 "is_admin": True,
-                "credits": 999999,
+                "credits": 99999999999999999999,
                 "guilds": [],
                 "created": time.time(),
             }
