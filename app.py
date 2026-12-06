@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # ==============================================================================
-#  JXE BR RANK GLORY — Master Web System & Core Automation
+#  JXE BR RANK GLORY — Master Web System & Core Automation (UNLIMITED EDITION)
 #  Brand: JXE | Mode: Battle Royale (BR Rank Glory) | Architecture: AIOHTTP Web
 # ==============================================================================
 
@@ -81,7 +81,7 @@ os.makedirs(ASSETS_DIR, exist_ok=True)
 TOKEN_CACHE_TTL = 3600
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "JXE")
 
-# Battle Royale Configuration (Strictly BR Mode)
+# Battle Royale Configuration (Strictly BR Mode - Unlimited Continuous Play)
 BR_MODE_ID = 1
 BR_MAP_ID = 1
 
@@ -92,6 +92,7 @@ START_MATCH_INTERVAL = 3.0
 NEW_MATCH_DELAY = 2.0
 MAX_MATCH_DURATION = 1500
 MATCH_IDLE_TIMEOUT = 30.0
+UNLIMITED_MAX_CONCURRENT = 999999  # Unlimited concurrent / sequential matches until manual pause
 
 TEAM_PEER_WAIT_TIMEOUT = 25.0
 TEAM_CREATE_WAIT = 1.0
@@ -334,6 +335,85 @@ class BotState:
 bot_state = BotState()
 
 import br_engine
+
+# ==================== UNLIMITED CONTINUOUS MATCH OVERRIDE ====================
+def _patch_br_engine_unlimited():
+    """
+    Removes the 8-match cap inside br_engine dynamically and ensures
+    continuous non-stop matchmaking until the user explicitly clicks Pause.
+    """
+    unlimited_attrs = (
+        "MAX_CONCURRENT_MATCHES",
+        "MAX_MATCHES",
+        "MATCH_LIMIT",
+        "MAX_GAMES",
+        "MAX_ROUNDS",
+        "MAX_SESSION_MATCHES",
+        "MAX_MATCH_COUNT",
+        "DEFAULT_MAX_MATCHES",
+        "DAILY_MATCH_LIMIT",
+    )
+    for attr in unlimited_attrs:
+        if hasattr(br_engine, attr):
+            try:
+                setattr(br_engine, attr, UNLIMITED_MAX_CONCURRENT)
+            except Exception:
+                pass
+    if not hasattr(br_engine, "MAX_CONCURRENT_MATCHES"):
+        br_engine.MAX_CONCURRENT_MATCHES = UNLIMITED_MAX_CONCURRENT
+
+    # Also patch any module-level semaphore inside br_engine that restricts concurrency to 8
+    for name, val in list(vars(br_engine).items()):
+        if isinstance(val, asyncio.Semaphore):
+            try:
+                setattr(br_engine, name, asyncio.Semaphore(UNLIMITED_MAX_CONCURRENT))
+            except Exception:
+                pass
+        elif isinstance(val, int) and val == 8 and ("MATCH" in name.upper() or "LIMIT" in name.upper() or "MAX" in name.upper()):
+            try:
+                setattr(br_engine, name, UNLIMITED_MAX_CONCURRENT)
+            except Exception:
+                pass
+
+    # Wrap br_engine.account_loop_guest so even if it exits after 8 matches, it immediately re-enters infinitely
+    if hasattr(br_engine, "account_loop_guest"):
+        _orig_loop = br_engine.account_loop_guest
+
+        async def _unlimited_account_loop_guest(uid: str, password: str, region_override: Optional[str] = None,
+                                              clan_override: Optional[str] = None, group_id: str = "default", *args, **kwargs):
+            uid_s = str(uid)
+            while True:
+                # Wait cleanly while manually paused by the user
+                while bot_state.is_paused(uid_s):
+                    bot_state.update_status(uid_s, "PAUSED", 0)
+                    await asyncio.sleep(1.5)
+                try:
+                    await _orig_loop(
+                        uid_s,
+                        password,
+                        region_override=region_override,
+                        clan_override=clan_override,
+                        group_id=group_id,
+                        *args,
+                        **kwargs,
+                    )
+                except asyncio.CancelledError:
+                    bot_state.update_status(uid_s, "OFFLINE")
+                    raise
+                except Exception as e:
+                    bot_state.log(f"[UNLIMITED LOOP] Worker restart for {uid_s}: {e}", "warning")
+
+                if bot_state.is_paused(uid_s):
+                    continue
+                # Reset per-account match counter if br_engine stopped because it reached 8
+                async with _global_match_lock:
+                    _global_match_counter[uid_s] = 0
+                bot_state.log(f"♾️ [CONTINUOUS MODE] Auto-continuing matches for {uid_s}...", "info")
+                await asyncio.sleep(1.0)
+
+        br_engine.account_loop_guest = _unlimited_account_loop_guest
+
+_patch_br_engine_unlimited()
 br_engine.set_bot_state(bot_state)
 
 
@@ -397,7 +477,7 @@ def load_users() -> dict:
             "admin": {
                 "password": hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest(),
                 "is_admin": True,
-                "credits": 99999999999999999999,
+                "credits": 999999,
                 "guilds": [],
                 "created": time.time(),
             }
@@ -407,7 +487,6 @@ def load_users() -> dict:
     try:
         with open(USERS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            # Ensure admin account is synced with ADMIN_PASSWORD ("JXE")
             admin_pwd_hash = hashlib.sha256(ADMIN_PASSWORD.encode()).hexdigest()
             if "admin" not in data or data.get("admin", {}).get("password") != admin_pwd_hash:
                 data["admin"] = {
@@ -463,6 +542,17 @@ def save_notices(notices: list):
         json.dump(notices, f, indent=2)
 
 
+def load_accounts() -> list:
+    if not os.path.exists(ACCOUNTS_FILE):
+        return []
+    try:
+        with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
 def _hash_password(pw: str) -> str:
     return hashlib.sha256(pw.encode()).hexdigest()
 
@@ -514,7 +604,7 @@ def load_all_team_files() -> list:
     return teams
 
 
-# ==================== TOKEN CACHE & DEVICES (LEVEL-UP-OUT) ====================
+# ==================== TOKEN CACHE & DEVICES ====================
 _token_cache_memo: Dict[str, Any] = {}
 _token_cache_memo_time: float = 0.0
 _TOKEN_CACHE_MEMO_TTL = 30.0
@@ -862,7 +952,6 @@ def _JXE_br_prefix(region="BD") -> str:
 
 
 def JXE_create_team(key: bytes, iv: bytes, game_version="1.132.21", region="BD") -> bytes:
-    """Create a BR Ranked squad room."""
     reg = str(region or "BD").upper()
     fields = {
         1: 1,
@@ -890,7 +979,6 @@ def JXE_create_team(key: bytes, iv: bytes, game_version="1.132.21", region="BD")
 
 
 def JXE_join_match(account_id: int, group_id: str, key: bytes, iv: bytes, region="BD", game_version="1.132.21") -> bytes:
-    """BR Ranked - join match room packet."""
     reg = str(region or "BD").upper()
     fields = {
         1: 4,
@@ -911,14 +999,12 @@ def JXE_join_match(account_id: int, group_id: str, key: bytes, iv: bytes, region
 
 
 def JXE_start_match(account_id: int, key: bytes, iv: bytes, region="BD") -> bytes:
-    """BR Ranked - leader starts matchmaking."""
     reg = str(region or "BD").upper()
     fields = {1: 9, 2: {1: int(account_id), 7: {1: "IDC3", 2: 410, 3: reg}}}
     return create_packet(create_proto(fields).hex(), _JXE_br_prefix(reg), key, iv)
 
 
 def JXE_get_team(account_id: int, key: bytes, iv: bytes) -> bytes:
-    """BR Ranked - refresh squad state."""
     return create_packet(create_proto({1: 72, 2: {1: int(account_id)}}).hex(), "0515", key, iv)
 
 
@@ -1196,14 +1282,12 @@ async def play_game(server_ip_port: str, thunder: str, sharma: str, udp_key: str
 
         bot_state.log(f"🚀 [MATCH #{match_index}] UDP Handshake → {server_ip_port} (DNS: {rip})", "info")
 
-        # Deliver thunder (CMD 447) and sharma (CMD 448)
         await asyncio.sleep(0.3)
         await loop.sock_sendto(sock, bytes.fromhex(thunder), (rip, port))
         await asyncio.sleep(0.2)
         await loop.sock_sendto(sock, bytes.fromhex(sharma), (rip, port))
         bot_state.log(f"📦 [MATCH #{match_index}] Startup Packets Delivered", "success")
 
-        # UDP KeepAlive Ping loop
         async def keepalive_loop():
             while not stop_event.is_set():
                 try:
@@ -1213,7 +1297,6 @@ async def play_game(server_ip_port: str, thunder: str, sharma: str, udp_key: str
                     pass
                 await asyncio.sleep(3.0)
 
-        # Anti-AFK Fire action loop
         async def anti_afk_loop():
             while not stop_event.is_set():
                 try:
@@ -1235,7 +1318,6 @@ async def play_game(server_ip_port: str, thunder: str, sharma: str, udp_key: str
                 if resp:
                     last_activity = time.time()
                     if len(resp) > 8:
-                        # Inspect frame CMD
                         cmd = resp[2] | (resp[3] << 8) if len(resp) >= 4 else 0
                         if cmd in [103, 107]:
                             bot_state.log(f"🏁 [MATCH #{match_index}] Server Match Finished! (CMD: {cmd})", "success")
@@ -1276,7 +1358,7 @@ async def play_game(server_ip_port: str, thunder: str, sharma: str, udp_key: str
         bot_state.update_status(uid_str, "IN_MATCH" if rem > 0 else "ONLINE", rem)
 
 
-# ==================== AUTHENTICATION & LOGIN WORKFLOW (LEVEL-UP-OUT) ====================
+# ==================== AUTHENTICATION & LOGIN WORKFLOW ====================
 _VER_CACHE: Optional[Tuple[str, str, str]] = None
 _VER_CACHE_TIME: float = 0.0
 
@@ -1452,7 +1534,6 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
 
     region = (region_override or "BD").upper()
 
-    # Fast-path: Check accounts.json for freshly generated account token
     if os.path.exists(ACCOUNTS_FILE):
         try:
             with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
@@ -1500,7 +1581,6 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
     _BAN_WORDS = ("ban", "suspend", "frozen", "freeze", "terminated", "blocked", "disabled", "restricted")
 
     try:
-        # 1. Grant Token (LEVEL-UP-OUT path with ban check)
         access_token = open_id = None
         platform = 4
         async with httpx.AsyncClient(timeout=10.0, verify=False) as cli:
@@ -1542,7 +1622,6 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
             if not (open_id and access_token):
                 return None
 
-            # 2. Persistent Device + MajorLogin & GetLoginData Payloads
             dev = _get_device_for_uid(str(uid))
             major_payload, login_payload = build_login_and_data_payloads(
                 access_token, open_id, platform, app_version, region=region,
@@ -1573,7 +1652,6 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
             if not jwt_token:
                 return None
 
-            # 3. GetLoginData (real functional_addrs, informational_addrs, level, exp, nickname)
             ld_res = await gl_get_login_data(login_payload, jwt_token, server_url_raw, release_v)
             def _gf(k, d=None):
                 if not ld_res:
@@ -1643,12 +1721,10 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
         auth_uid=auth_uid,
     )
 
-    # Auto Join Clan / Guild if specified
     clan_id = clan_override or os.environ.get("AUTO_JOIN_CLAN_ID", "")
     if clan_id and account_data.get("token"):
         asyncio.create_task(join_clan(account_data["token"], clan_id))
 
-    # Initialize Team Group State
     if group_id not in _team_states:
         _team_states[group_id] = {
             "lock": asyncio.Lock(),
@@ -1667,7 +1743,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
 
     play_matches = []
 
-    # Team coordinator for Squad Leader
     async def _team_coordinator(writer: asyncio.StreamWriter):
         try:
             deadline = time.time() + TEAM_PEER_WAIT_TIMEOUT
@@ -1685,10 +1760,9 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
             if not is_leader:
                 return
 
-            bot_state.log(f"👑 [TEAM {group_id}] {uid_str} is Squad Leader! Creating BR squad...", "success")
+            bot_state.log(f"👑 [TEAM {group_id}] {uid_str} is Squad Leader! Creating BR squad (UNLIMITED MODE)...", "success")
             await asyncio.sleep(TEAM_READY_DELAY)
 
-            # Send JXE BR Ranked Create Team Packet
             pkt = JXE_create_team(key, iv, region=region)
             if not writer.is_closing():
                 writer.write(pkt)
@@ -1696,7 +1770,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
 
             await asyncio.sleep(TEAM_CREATE_WAIT)
 
-            # Invite other 3 bots in group
             invite_targets = [int(p["account_id"]) for u, p in peers_copy.items() if u != uid_str and str(p.get("account_id")).isdigit()]
             for tuid in invite_targets:
                 try:
@@ -1709,7 +1782,7 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
                     pass
                 await asyncio.sleep(0.3)
 
-            # Loop sending ready and match start
+            # Unlimited continuous matchmaking loop until user pauses manually
             while not bot_state.is_paused(uid_str):
                 await asyncio.sleep(3.0)
                 try:
@@ -1718,7 +1791,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
                         writer.write(rdy)
                         await writer.drain()
                     await asyncio.sleep(1.0)
-                    # Start BR Match
                     sm = JXE_start_match(int(account_id), key, iv, region=region)
                     if not writer.is_closing():
                         writer.write(sm)
@@ -1733,7 +1805,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
         except Exception as e:
             bot_state.log(f"Coordinator error: {e}", "error")
 
-    # Gateway TCP Loop & Match Listener
     ka_task = None
     coord_task = None
     writer = None
@@ -1751,7 +1822,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
         bot_state.register_writer(uid_str, writer)
         optimize_tcp_socket(writer.get_extra_info("socket"))
 
-        # Send TCP Online startup token packet (identical to JXEFASTGG reference logic)
         tcp_online = await build_tcp_startup_packet(
             account_id=account_id,
             token=account_data.get("token") or "",
@@ -1764,7 +1834,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
         writer.write(bytes.fromhex(tcp_online))
         await writer.drain()
 
-        # Send initial keepalive
         ka = await send_keep_alive(region)
         if ka:
             writer.write(ka)
@@ -1792,10 +1861,8 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
             if team_state["leader_uid"] is None or uid_str < str(team_state["leader_uid"]):
                 team_state["leader_uid"] = uid_str
 
-        # Launch Squad Coordinator if leader
         coord_task = asyncio.create_task(_team_coordinator(writer))
 
-        # Main read loop (with Free Fire TCP frame reassembly)
         recv_buf = bytearray()
         async def _read_next_frame():
             while True:
@@ -1830,10 +1897,8 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
 
             hex_data = data.hex()
 
-            # Handle Team Invite (CMD 0500)
             if hex_data.startswith("05") and len(data) > 10:
                 try:
-                    # Accept invite if received from leader
                     if team_state["leader_uid"] != uid_str:
                         acc = accept_team_invite(int(team_state["leader_uid"] or 0), group_id, key, iv, region=region)
                         if not writer.is_closing():
@@ -1848,7 +1913,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
                     pass
                 continue
 
-            # Handle Match Found (CMD 0300)
             if hex_data.startswith("0300") and len(data) >= 150:
                 bot_state.log(f"🎯 [MATCH FOUND] Gateway dispatched match to {uid_str}!", "success")
                 try:
@@ -1876,6 +1940,9 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
                         match_index = await _inc_match(uid_str)
                         bot_state.increment_match_started()
                         bot_state.update_status(uid_str, "IN_MATCH", await _get_match_count(uid_str))
+
+                        # Clean up finished tasks so memory never grows over unlimited matches
+                        play_matches[:] = [t for t in play_matches if not t.done()]
 
                         new_match = asyncio.create_task(play_game(
                             server_ip_port=server_ip_port,
@@ -1909,7 +1976,7 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
     except Exception as e:
         bot_state.log(f"Worker session error for {uid_str}: {e}", "error")
     finally:
-        bot_state.update_status(uid_str, "OFFLINE")
+        bot_state.update_status(uid_str, "PAUSED" if bot_state.is_paused(uid_str) else "OFFLINE")
         async with team_state["lock"]:
             team_state["peers"].pop(uid_str, None)
 
@@ -1920,6 +1987,10 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
     bot_state.account_workers[uid_str] = asyncio.current_task()
     while True:
         try:
+            while bot_state.is_paused(uid_str):
+                bot_state.update_status(uid_str, "PAUSED", 0)
+                await asyncio.sleep(1.5)
+
             bot_state.update_status(uid_str, "CONNECTING")
             ad = await process_account_uid_pass(uid_str, password, region_override)
             if ad == "BANNED":
@@ -1933,14 +2004,14 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
 
             bot_state.log(f"✨ [AUTHENTICATED] {uid_str} ({ad.get('nickname')}) | Group: {group_id}", "success")
             await run_account_worker(ad, uid_str, region_override, clan_override, group_id=group_id)
-            await asyncio.sleep(3)
+            await asyncio.sleep(2)
 
         except asyncio.CancelledError:
             bot_state.update_status(uid_str, "OFFLINE")
             break
         except Exception as e:
             bot_state.log(f"Loop error for {uid_str}: {e}", "error")
-            await asyncio.sleep(6)
+            await asyncio.sleep(5)
 
 
 # ==================== FOUR-ACCOUNT SQUAD CREATION ====================
@@ -1980,7 +2051,6 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
         bot_state.create_meta["stage_text"] = f"Generating accounts · 0 of {count}"
         loop = asyncio.get_running_loop()
 
-        # Generate accounts via AccountGenerator in executor (Active mode: Level 2, 48 EXP)
         accounts = await loop.run_in_executor(
             None,
             lambda: AccountGenerator.generate_batch(
@@ -2001,7 +2071,6 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
         bot_state.create_meta["step"] = 3
         bot_state.create_meta["stage_text"] = f"Preparing group for clan {clan_id}..."
 
-        # Save to team file
         team_accounts = [
             {
                 "uid": str(a["uid"]),
@@ -2021,7 +2090,6 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
         gid = save_team_file(clan_id, region, team_accounts)
         _prog(f"📦 [TEAM SAVED] Created Group {gid} ({len(accounts)} bots)")
 
-        # Pre-seed session cache with active tokens and real session keys (only when JWT exists)
         for a in accounts:
             uid_s = str(a["uid"])
             tok_val = a.get("jwt_token") or a.get("token")
@@ -2073,8 +2141,7 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
                 cache_set(uid_s, entry)
                 br_engine.cache_set(uid_s, entry)
 
-        # Launch workers for each bot
-        _prog(f"⚡ Launching {len(accounts)} BR Glory bot workers into lobby...")
+        _prog(f"⚡ Launching {len(accounts)} BR Glory bot workers into UNLIMITED lobby...")
         for i, a in enumerate(accounts):
             uid_s = str(a["uid"])
             acc_id_s = str(a.get("account_id") or uid_s)
@@ -2100,8 +2167,8 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
             _prog(f"   ✓ Bot worker {i+1}/{len(accounts)} active (UID: {a['uid']})")
             await asyncio.sleep(0.2)
 
-        bot_state.create_meta["stage_text"] = f"Group ready · {len(accounts)}/{count} bots live!"
-        _prog(f"🎉 All {len(accounts)} JXE BR Rank Glory bots active & matchmaking!")
+        bot_state.create_meta["stage_text"] = f"Group ready · {len(accounts)}/{count} bots live (Unlimited)!"
+        _prog(f"🎉 All {len(accounts)} JXE BR Rank Glory bots active & matchmaking continuously!")
         return accounts
 
     except Exception as e:
@@ -2146,7 +2213,7 @@ async def serve_admin(request):
 
 
 async def api_ping(request):
-    return aiohttp.web.json_response({"pong": True, "app": "JXE BR RANK GLORY", "version": "OB55"})
+    return aiohttp.web.json_response({"pong": True, "app": "JXE BR RANK GLORY", "version": "OB55", "mode": "UNLIMITED"})
 
 
 async def api_stats(request):
@@ -2211,7 +2278,7 @@ async def api_stats(request):
         "create_meta": bot_state.create_meta,
         "create_progress": bot_state.create_progress[-30:],
         "team_size": sum(len(ts["peers"]) for ts in _team_states.values()),
-        "max_concurrent_matches": br_engine.MAX_CONCURRENT_MATCHES,
+        "max_concurrent_matches": UNLIMITED_MAX_CONCURRENT,
         "clans": clan_summaries,
     }
     return aiohttp.web.Response(
@@ -2550,7 +2617,6 @@ async def api_teams(request):
                 "last_match_time": live.get("last_match_time") or "Ready",
             })
 
-        # 4 bots share 1 squad match -> deduplicate squad active/done counts using max across squad bots
         active_matches = max(active_list) if active_list else 0
         matches_played = max(played_list) if played_list else 0
 
@@ -2593,7 +2659,7 @@ async def api_teams(request):
             asyncio.create_task(fetch_clan_info_live(cid, region=reg))
         except Exception:
             pass
-    return aiohttp.web.json_response({"ok": True, "teams": enriched, "max_concurrent_matches": br_engine.MAX_CONCURRENT_MATCHES})
+    return aiohttp.web.json_response({"ok": True, "teams": enriched, "max_concurrent_matches": UNLIMITED_MAX_CONCURRENT})
 
 
 async def api_team_delete(request):
@@ -3061,7 +3127,6 @@ async def api_admin_history(request):
 def create_web_app() -> aiohttp.web.Application:
     app = aiohttp.web.Application()
 
-    # Route mappings
     app.router.add_get("/", serve_login)
     app.router.add_get("/login", serve_login)
     app.router.add_get("/dashboard", serve_dashboard)
@@ -3069,18 +3134,15 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_get("/admin-panel", serve_admin)
     app.router.add_get("/admin-panel/", serve_admin)
 
-    # Static assets
     if os.path.exists(ASSETS_DIR):
         app.router.add_static("/assets/", ASSETS_DIR, name="assets")
 
-    # REST APIs
     app.router.add_get("/api/ping", api_ping)
     app.router.add_get("/api/stats", api_stats)
     app.router.add_get("/api/state", api_state)
     app.router.add_get("/api/progress", api_progress)
     app.router.add_post("/api/logs/clear", api_logs_clear)
 
-    # Account and Squad APIs
     app.router.add_post("/api/create_team", api_create_team)
     app.router.add_post("/api/account/add", api_account_add)
     app.router.add_post("/api/account/delete", api_account_delete)
@@ -3092,7 +3154,6 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_post("/api/team/delete", api_team_delete)
     app.router.add_get("/api/clan/info", api_clan_info)
 
-    # User & Auth APIs
     app.router.add_post("/api/auth/register", api_register)
     app.router.add_post("/api/auth/login", api_login)
     app.router.add_post("/api/auth/logout", api_logout)
@@ -3104,7 +3165,6 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_get("/api/user/history", api_history)
     app.router.add_get("/api/notices", api_notices)
 
-    # Admin APIs
     app.router.add_post("/api/admin/login", api_admin_login)
     app.router.add_post("/api/admin/coupon/create", api_admin_create_coupon)
     app.router.add_get("/api/admin/coupons", api_admin_coupons)
@@ -3122,7 +3182,7 @@ def create_web_app() -> aiohttp.web.Application:
 async def main():
     print_colored("╔══════════════════════════════════════════════════════╗", Colors.MAGENTA)
     print_colored("║     👑  J X E   B R   R A N K   G L O R Y  👑        ║", Colors.MAGENTA)
-    print_colored("║      Modern Web System — Free Fire Automation        ║", Colors.CYAN)
+    print_colored("║  Unlimited Continuous Mode — Free Fire Automation    ║", Colors.CYAN)
     print_colored("╚══════════════════════════════════════════════════════╝", Colors.MAGENTA)
 
     app = create_web_app()
@@ -3137,7 +3197,6 @@ async def main():
     print_info(f"Live Console     : http://localhost:{WEB_PORT}/index")
     print_info(f"Admin Panel      : http://localhost:{WEB_PORT}/admin-panel")
 
-    # Autoload active squad files
     existing_teams = load_all_team_files()
     if existing_teams:
         print_info(f"Auto-loading {len(existing_teams)} active squad teams from {TEAMS_DIR}...")
